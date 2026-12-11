@@ -73,8 +73,16 @@ async def test_events_of_a_day_filters_the_month(client, api):
     assert r["is_holiday"] is False and api.calls[1][1][0]["month"] == 8
 
 
-async def test_month_lists_events_and_layout(client, api):
-    api["fetchEventCalendarAction"] = fixture("month8.json")
+@pytest.mark.parametrize("has_columns", [True, False])
+async def test_month_lists_events_and_layout(client, api, has_columns):
+    month = fixture("month8.json")
+    if not has_columns:
+        for day in month["data"]["day_list"]:
+            day.pop("column_index", None)
+        converted = fixture("convert.json")
+        converted["response"]["data"]["date_list"][0].update(month=8, day=1, day_title="جمعه")
+        api["convertDateAction"] = converted
+    api["fetchEventCalendarAction"] = month
     r = (await client.call_tool("ti_month", {"year": 1405, "month": 8})).structured_content
     assert r["month_name"] == "آبان" and r["days"] == 30 and len(r["events"]) == 14
     assert (
@@ -82,6 +90,22 @@ async def test_month_lists_events_and_layout(client, api):
         and r["first_day_weekday"] == "جمعه"
         and r["gregorian_months"].startswith("October - November 2026")
     )
+    if not has_columns:
+        assert api.calls[-1] == ("convertDateAction", [{"day": 1, "year": 1405, "month": 8, "currentBase": 0}])
+
+
+async def test_compact_month_uses_full_events_from_year(client, api):
+    converted = fixture("convert.json")
+    converted["response"]["data"]["date_list"][0].update(month=1, day=1)
+    api["convertDateAction"] = converted
+    compact = {"status_code": 200, "data": {"event_list": [{"jalali_day": 1, "jalali_month": 1}]}}
+    api["fetchEventCalendarAction"] = {"ok": True, "value": compact}
+    api["fetchEventYearlyCalendarAction"] = {"ok": True, "value": fixture("year.json")}
+    result = await client.call_tool("ti_events", {"date": "1405-01-01"})
+    assert not result.is_error
+    data = result.structured_content
+    assert data["is_holiday"] and any("نوروز" in event["title"] for event in data["events"])
+    assert [name for name, _ in api.calls[-2:]] == ["fetchEventCalendarAction", "fetchEventYearlyCalendarAction"]
 
 
 async def test_month_rejects_bad_month(client, api):
@@ -146,8 +170,10 @@ async def test_cities_lists_provinces_then_cities(client, api):
     assert r.is_error and "No province" in r.content[0].text
 
 
-async def test_on_this_day_parses_the_today_page(client, api):
-    api["GET /today"] = (FIXTURES / "today.html").read_text(encoding="utf-8")
+@pytest.mark.parametrize("class_separator", ["__", "_"])
+async def test_on_this_day_parses_the_today_page(client, api, class_separator):
+    page = (FIXTURES / "today.html").read_text(encoding="utf-8")
+    api["GET /today"] = page.replace("__root__title", f"{class_separator}root__title")
     api["fetchCurrentTimeAction"] = fixture("now.json")
     r = (await client.call_tool("ti_on_this_day", {})).structured_content
     assert [i["kind"] for i in r["items"]] == ["death", "event", "birth", "event"]
@@ -200,8 +226,8 @@ async def test_qibla_bearing_for_a_capital(client, api):
     assert r["city"] == "شیراز" and 230 < r["qibla_bearing_deg"] < 245 and 1000 < r["distance_km"] < 1800
 
 
-async def test_stale_action_id_is_rediscovered():
-    """A 404 'Server action not found' makes the client read the new id from the site's scripts and retry."""
+@pytest.mark.parametrize("fallback_page", [False, True])
+async def test_stale_action_id_is_rediscovered(fallback_page):
     new = "7f" + "ab" * 20
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -211,7 +237,10 @@ async def test_stale_action_id_is_rediscovered():
             js = f'let a=(0,I.createServerReference)("{new}",I.callServer,void 0,I.findSourceMapURL,"fetchCurrentTimeAction");'
             return httpx.Response(200, text=js)
         if request.headers["next-action"] == new:
-            return httpx.Response(200, content=flight(fixture("now.json")))
+            result = fixture("now.json")
+            return httpx.Response(200, content=flight({"ok": True, "value": result} if fallback_page else result))
+        if fallback_page:
+            return httpx.Response(200, headers={"Content-Type": "text/x-component"}, content=b'2:"$Sreact.fragment"\n')
         return httpx.Response(404, text="Server action not found.")
 
     http.set_transport(httpx.MockTransport(handler))

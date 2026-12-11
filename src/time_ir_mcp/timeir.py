@@ -69,9 +69,11 @@ async def _convert(date: str | None, calendar: Calendar) -> dict:
         }
     y, m, d = _parse_date(date)
     r = await action("convertDateAction", [{"day": d, "year": y, "month": m, "currentBase": BASE[calendar]}])
-    if not r.get("ok"):
-        raise ToolError(f"time.ir: {r.get('error', {}).get('error_message', 'conversion failed')} ({calendar} {date}).")
-    by = {x["date_type"]: x for x in r["response"]["data"]["date_list"]}
+    response = r.get("response", r)
+    if r.get("ok") is False or response.get("status_code", 200) != 200:
+        error = (r.get("error") or {}).get("error_message") or response.get("message") or "conversion failed"
+        raise ToolError(f"time.ir: {error} ({calendar} {date}).")
+    by = {x["date_type"]: x for x in response["data"]["date_list"]}
     return {
         **{k: _ymd(v["year"], v["month"], v["day"]) for k, v in by.items()},
         "weekday": by["jalali"]["day_title"],
@@ -113,7 +115,12 @@ async def _month(year: int, month: int) -> dict:
     )
     if r.get("status_code") != 200:
         raise ToolError(f"time.ir: {r.get('message') or 'no calendar for that month'}.")
-    return r["data"]
+    data = r["data"]
+    if any("jalali_year" not in event for event in data["event_list"]):
+        # The monthly page uses compact cards. The annual view keeps the complete dates and descriptions.
+        annual = await _year(year)
+        data = {**data, "event_list": annual[month - 1]["event_list"]}
+    return data
 
 
 def _month_events(data: dict, year: int, month: int) -> list[dict]:
@@ -166,6 +173,10 @@ async def ti_month(
         return " - ".join(x["month_title"] for x in ms) + f" {ms[0]['year']}"
 
     events = [_event(e, dates=False) for e in _month_events(data, year, month)]
+    column = days[0].get("column_index")
+    first_weekday = (
+        WEEKDAYS[column] if column is not None else (await _convert(_ymd(year, month, 1), "jalali"))["weekday"]
+    )
     return {
         "year": year,
         "month": month,
@@ -173,7 +184,7 @@ async def ti_month(
         "gregorian_months": span(1),
         "hijri_months": span(2),
         "days": len(days),
-        "first_day_weekday": WEEKDAYS[days[0]["column_index"]],
+        "first_day_weekday": first_weekday,
         "holiday_days": sorted({d["index_in_base1"] for d in days if d["is_holiday"]}),
         "fridays": [d["index_in_base1"] for d in days if d["is_weekend"]],
         "events": events,
@@ -497,7 +508,7 @@ async def ti_on_this_day(
     page = await get_text("/today")
     items = []
     for raw, en, when in re.findall(
-        r'__root__title">(.*?)<span class="[^"]*__title__date( en)?[ "][^>]*>\[([^\]]*)\]</span>', page, re.S
+        r'_root__title">(.*?)<span class="[^"]*__title__date( en)?[ "][^>]*>\[([^\]]*)\]</span>', page, re.S
     ):
         title = _txt(raw)
         k = "birth" if re.match(r"(زادروز|تولد)", title) else "death" if title.startswith("درگذشت") else "event"

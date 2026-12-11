@@ -3,7 +3,7 @@
 The site is a Next.js app: its pages call "server actions" (POST to a page path with a `next-action` id header and a
 JSON array of arguments) and the server fetches api.time.ir with a secret key. `action` calls those server actions the
 way the site's own scripts do. Action ids change with each deployment, so they are looked up by function name in the
-site's JavaScript when the built-in id is rejected (HTTP 404 "Server action not found").
+site's JavaScript when the built-in id is rejected or Next.js returns a page instead of an action result.
 """
 
 from __future__ import annotations
@@ -191,18 +191,20 @@ async def action(name: str, args: list[Any], path: str = "/", resolve_refs: bool
         return copy.deepcopy(hit[1])
     for attempt in (0, 1):
         r, content = await _call(path, ACTION_IDS[name], args)
-        if r.status_code == 404 and attempt == 0:
-            await _discover()
-            if name not in ACTION_IDS:
+        rows = parse_flight(content) if r.status_code < 400 else {}
+        result = rows.get("1")
+        is_page = result is None and r.headers.get("content-type", "").startswith("text/x-component")
+        if attempt == 0 and (r.status_code == 404 or r.status_code == 200 and is_page):
+            if name not in await _discover():
                 raise ApiError(f"time.ir no longer has the '{name}' action; the site changed.")
             continue
         break
     if r.status_code >= 400:
         raise ApiError(_status_message(r), r.status_code)
-    rows = parse_flight(content)
-    result = rows.get("1")
     if result is None:
         raise ApiError("time.ir returned no data for that request.", r.status_code)
+    if isinstance(result, dict) and result.get("ok") is True and isinstance(result.get("value"), dict):
+        result = result["value"]
     if resolve_refs:
         result = resolve(result, rows)
     if len(_cache) >= CACHE_MAX:
@@ -291,7 +293,7 @@ async def _read_capped(r: httpx.Response, host: str) -> bytes:
     return bytes(buf)
 
 
-async def _discover() -> None:
+async def _discover() -> dict[str, str]:
     """Refresh ACTION_IDS from the `createServerReference("<id>", ..., "<name>")` calls in the site's scripts."""
     global DEPLOYMENT
     found: dict[str, str] = {}
@@ -308,6 +310,7 @@ async def _discover() -> None:
         if all(n in found for n in _DEFAULT_IDS):
             break
     ACTION_IDS.update(found)
+    return found
 
 
 def _retry_after(r: httpx.Response) -> float | None:
